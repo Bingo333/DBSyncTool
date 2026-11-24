@@ -176,8 +176,8 @@ public sealed class SnapshotExporter(ISchemaReader schemaReader, IDataFingerprin
             var values = new List<string>(columns.Count);
             foreach (var column in columns)
             {
-                var value = reader[column.Name];
-                values.Add(value == DBNull.Value ? "\\N" : EscapeCsv(Convert.ToString(value) ?? string.Empty));
+                var value = DbValueFormatter.Format(reader[column.Name]);
+                values.Add(value is null ? "\\N" : EscapeCsv(value));
             }
 
             await writer.WriteLineAsync(string.Join(",", values));

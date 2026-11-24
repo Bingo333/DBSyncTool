@@ -130,6 +130,7 @@ public sealed class DirectCompareViewModelTests
             new FakeSqlGenerator(),
             new DBSync.Desktop.Services.DiffReportExporter(),
             new FakeFingerprinter(),
+            new FakeFullRowReader(),
             new NullWindowProvider());
     }
 

@@ -80,6 +80,12 @@ public partial class DirectCompareViewModel : ObservableObject, IPageViewModel
     private readonly Dictionary<string, IReadOnlyList<IReadOnlyDictionary<string, string?>>> _sourceFullData = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// 缓存的目标库变更行数据，键为比对使用的表名（TableKey），
+    /// 用于逐列比出真正有差异的字段
+    ///</summary>
+    private readonly Dictionary<string, IReadOnlyDictionary<string, IReadOnlyDictionary<string, string?>>> _targetChangedRows = new(StringComparer.Ordinal);
+
+    /// <summary>
     /// 应用设置
     ///</summary>
     private AppSettings _settings;
@@ -657,6 +663,10 @@ public partial class DirectCompareViewModel : ObservableObject, IPageViewModel
                 var diff = _dataDiffs[tableName];
                 if (!diff.Skipped && (diff.RowsToInsert.Count > 0 || diff.ChangedRows.Count > 0))
                     await LoadSourceFullDataAsync(sourceConn, tableName, sourceTable);
+
+                // 再读目标库对应行，用于把 UPDATE 裁剪为只更新有差异的字段
+                if (!diff.Skipped && diff.ChangedRows.Count > 0)
+                    await LoadTargetChangedRowsAsync(targetConn, targetTable, tableName, diff);
             }
 
             BuildSchemaPreview(_schemaDiff);
@@ -999,7 +1009,15 @@ public partial class DirectCompareViewModel : ObservableObject, IPageViewModel
 
         if (node.GenerateUpdate && dataDiff.ChangedRows.Count > 0)
         {
-            var (updateRows, missingCount) = SqlGeneratorRows.ResolveRowsForUpdate(sourceTable, dataDiff, _sourceFullData, tableName);
+            var (rows, missingCount) = SqlGeneratorRows.ResolveRowsForUpdate(sourceTable, dataDiff, _sourceFullData, tableName);
+
+            // 逐列比对目标库取值，只保留真正有差异的字段
+            var targetRows = _targetChangedRows.GetValueOrDefault(tableName);
+            var updateRows = SqlGeneratorRows.BuildChangedColumnRows(sourceTable, rows, targetRows);
+
+            if (rows.Count > 0 && targetRows is null)
+                sb.AppendLine($"-- 提示：未读取到 {tableName} 目标库行数据，本次按整行字段更新");
+
             if (updateRows.Count > 0)
             {
                 sb.AppendLine($"-- {tableName} 数据变更 {updateRows.Count} 行");
@@ -1042,6 +1060,31 @@ public partial class DirectCompareViewModel : ObservableObject, IPageViewModel
     }
 
     /// <summary>
+    /// 读取目标库中变更行的数据并缓存，供生成 UPDATE 时逐列比对差异。
+    /// 读取失败只记录日志，此时 UPDATE 会回退为更新整行。
+    ///</summary>
+    /// <param name="connection">目标库连接</param>
+    /// <param name="table">目标库表结构</param>
+    /// <param name="tableName">比对使用的表名（TableKey）</param>
+    /// <param name="diff">数据差异</param>
+    private async Task LoadTargetChangedRowsAsync(DatabaseConnection connection, TableModel table, string tableName, DataDiff diff)
+    {
+        try
+        {
+            var rows = await DataRowLookup.ReadByPrimaryKeysAsync(
+                _fullRowReader, connection, table, diff.ChangedRows, CancellationToken.None);
+
+            if (rows.Count > 0)
+                _targetChangedRows[tableName] = rows;
+        }
+        catch (Exception ex)
+        {
+            _targetChangedRows.Remove(tableName);
+            Log.Warning(ex, "读取 {Table} 目标库行数据失败，UPDATE 将改为更新整行", tableName);
+        }
+    }
+
+    /// <summary>
     /// 清空比对结果
     ///</summary>
     private void ClearResults()
@@ -1055,6 +1098,7 @@ public partial class DirectCompareViewModel : ObservableObject, IPageViewModel
         _dataDiffs.Clear();
         _sourceTableMap.Clear();
         _sourceFullData.Clear();
+        _targetChangedRows.Clear();
         SelectedDiffItem = null;
         SelectedDiffSqlText = "";
     }

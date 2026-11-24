@@ -63,6 +63,11 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
     private readonly IDataFingerprinter _fingerprinter;
 
     /// <summary>
+    /// 完整行数据读取器，用于读取当前库变更行的各列取值，据此裁剪 UPDATE 的赋值字段
+    ///</summary>
+    private readonly IFullRowReader _fullRowReader;
+
+    /// <summary>
     /// 窗口提供者，用于获取主窗口以访问文件选择器和模态对话框
     ///</summary>
     private readonly IWindowProvider _windowProvider;
@@ -86,6 +91,13 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
     /// 最近一次实际参与比对的快照表
     ///</summary>
     private IReadOnlyList<TableModel> _comparedSnapshotTables = [];
+
+    /// <summary>
+    /// 当前库里变更行的数据，表名 → （主键字符串 → 行数据），
+    /// 用于逐列比出真正有差异的字段
+    ///</summary>
+    private readonly Dictionary<string, IReadOnlyDictionary<string, IReadOnlyDictionary<string, string?>>> _targetChangedRows
+        = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// 批量同步节点状态时的刷新抑制标记
@@ -373,6 +385,7 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
         ISqlGenerator sqlGenerator,
         DiffReportExporter reportExporter,
         IDataFingerprinter fingerprinter,
+        IFullRowReader fullRowReader,
         IWindowProvider windowProvider)
     {
         _connectionStore = connectionStore;
@@ -382,6 +395,7 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
         _sqlGenerator = sqlGenerator;
         _reportExporter = reportExporter;
         _fingerprinter = fingerprinter;
+        _fullRowReader = fullRowReader;
         _windowProvider = windowProvider;
         _settings = _appSettingsStore.Load();
         CompareSnapshotPath = _settings.LastSnapshotPath ?? string.Empty;
@@ -538,6 +552,7 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
             CompareSchemaNodes.Clear();
             CompareDataSummaries.Clear();
             _loadedDataDiffs.Clear();
+            _targetChangedRows.Clear();
             _comparedSnapshotTables = [];
 
             if (SnapshotCompareTables.Count == 0)
@@ -607,6 +622,7 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
                 }
 
                 _loadedDataDiffs[table.FullName] = DataComparer.Compare(currentRows, snapshotRows, false);
+                await LoadTargetChangedRowsAsync(connection, currentTable, _loadedDataDiffs[table.FullName]);
             }
 
             BuildDataPreview(_loadedDataDiffs, selectedSnapshotTables);
@@ -626,6 +642,33 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
             CompareProgressText = "比对失败";
             LogSummary = ex.Message;
             Log.Error(ex, "执行比对失败");
+        }
+    }
+
+    /// <summary>
+    /// 读取当前库中变更行的完整数据并缓存，供生成 UPDATE 时逐列比对差异。
+    /// 读取失败只记录日志，此时 UPDATE 会回退为更新整行。
+    ///</summary>
+    /// <param name="connection">当前库连接</param>
+    /// <param name="table">当前库表结构</param>
+    /// <param name="diff">数据差异</param>
+    private async Task LoadTargetChangedRowsAsync(DatabaseConnection connection, TableModel table, DataDiff diff)
+    {
+        if (diff.Skipped || diff.ChangedRows.Count == 0)
+            return;
+
+        try
+        {
+            var rows = await DataRowLookup.ReadByPrimaryKeysAsync(
+                _fullRowReader, connection, table, diff.ChangedRows, CancellationToken.None);
+
+            if (rows.Count > 0)
+                _targetChangedRows[table.FullName] = rows;
+        }
+        catch (Exception ex)
+        {
+            _targetChangedRows.Remove(table.FullName);
+            Log.Warning(ex, "读取 {Table} 当前库行数据失败，UPDATE 将改为更新整行", table.FullName);
         }
     }
 
@@ -931,6 +974,7 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
         SelectedDiffItem = null;
         _loadedSchemaDiff = null;
         _loadedDataDiffs.Clear();
+        _targetChangedRows.Clear();
         _comparedSnapshotTables = [];
         _ = LoadCompareDatabasesAsync();
     }
@@ -1593,7 +1637,7 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
     /// <summary>
     /// 生成数据变更（UPDATE）语句块。
     /// 差异结果中只保存主键值和哈希，必须借助快照的完整行数据还原各列取值，
-    /// 否则 UPDATE 只有主键、没有 SET 赋值。
+    /// 再与当前库对应行逐列比对，只更新真正有差异的字段。
     ///</summary>
     /// <param name="dbType">数据库类型</param>
     /// <param name="tableName">表全名</param>
@@ -1603,12 +1647,19 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
     private string BuildUpdateSqlBlock(DatabaseType dbType, string tableName, TableModel table, DataDiff dataDiff)
     {
         var (rows, missingCount) = SqlGeneratorRows.ResolveRowsForUpdate(table, dataDiff, _loadedSnapshot?.FullData);
+
+        // 逐列比对当前库取值，只保留真正有差异的字段
+        var targetRows = _targetChangedRows.GetValueOrDefault(tableName);
+        var updateRows = SqlGeneratorRows.BuildChangedColumnRows(table, rows, targetRows);
         var lines = new List<string>();
 
-        if (rows.Count > 0)
+        if (rows.Count > 0 && targetRows is null)
+            lines.Add($"-- 提示：未读取到 {tableName} 当前库行数据，本次按整行字段更新");
+
+        if (updateRows.Count > 0)
         {
-            lines.Add($"-- {tableName} 数据变更 {rows.Count} 行");
-            lines.AddRange(_sqlGenerator.GenerateUpdateStatements(dbType, table, rows));
+            lines.Add($"-- {tableName} 数据变更 {updateRows.Count} 行");
+            lines.AddRange(_sqlGenerator.GenerateUpdateStatements(dbType, table, updateRows));
         }
 
         if (missingCount > 0)

@@ -1,6 +1,5 @@
 using System.Data;
 using System.Data.Common;
-using System.Globalization;
 using System.Runtime.CompilerServices;
 using DBSync.Core.Extensions;
 using DBSync.Core.Models;
@@ -44,10 +43,7 @@ public sealed class DatabaseFullRowReader : IFullRowReader
         {
             var row = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
             foreach (var columnName in columns)
-            {
-                var value = reader[columnName];
-                row[columnName] = value == DBNull.Value ? null : FormatValue(value);
-            }
+                row[columnName] = DbValueFormatter.Format(reader[columnName]);
 
             yield return row;
         }
@@ -75,20 +71,6 @@ public sealed class DatabaseFullRowReader : IFullRowReader
             ? sql
             : $"{sql}{Environment.NewLine}WHERE {cleanedWhere}";
     }
-
-    /// <summary>
-    /// 将数据库值格式化为可写入 SQL 文本的字符串。
-    /// </summary>
-    /// <param name="value">数据库原始值</param>
-    /// <returns>字符串值</returns>
-    private static string FormatValue(object value) => value switch
-    {
-        DateTime dateTime => dateTime.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture),
-        DateTimeOffset dateTimeOffset => dateTimeOffset.ToString("yyyy-MM-dd HH:mm:ss.fffzzz", CultureInfo.InvariantCulture),
-        TimeSpan timeSpan => timeSpan.ToString(@"hh\:mm\:ss\.fff", CultureInfo.InvariantCulture),
-        bool boolean => boolean ? "1" : "0",
-        _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty
-    };
 
     /// <summary>
     /// 按数据库类型创建连接。
