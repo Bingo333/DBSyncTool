@@ -131,6 +131,7 @@ public sealed class DirectCompareViewModelTests
             new DBSync.Desktop.Services.DiffReportExporter(),
             new FakeFingerprinter(),
             new FakeFullRowReader(),
+            new FakeSnapshotTableDataReader(),
             new NullWindowProvider());
     }
 
@@ -241,6 +242,26 @@ public sealed class DirectCompareViewModelTests
         }
     }
 
+    private sealed class FakeSnapshotTableDataReader : DBSync.Core.Snapshot.ISnapshotTableDataReader
+    {
+        public Task<DBSync.Core.Snapshot.ISnapshotTableDataSession> OpenAsync(
+            string filePath,
+            string password,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult<DBSync.Core.Snapshot.ISnapshotTableDataSession>(new FakeSnapshotTableDataSession());
+    }
+
+    private sealed class FakeSnapshotTableDataSession : DBSync.Core.Snapshot.ISnapshotTableDataSession
+    {
+        public Task<IReadOnlyList<RowHash>> ReadFingerprintsAsync(string tableName, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<RowHash>>([]);
+
+        public Task<IReadOnlyList<IReadOnlyDictionary<string, string?>>> ReadFullDataAsync(string tableName, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<IReadOnlyDictionary<string, string?>>>([]);
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     private sealed class FakeSnapshotExporter : DBSync.Core.Snapshot.ISnapshotExporter
     {
         public Task ExportAsync(DatabaseConnection connection, DBSync.Core.Models.ExportOptions options, Stream output, IProgress<(int currentTable, int totalTables, string tableName, long currentRow)>? progress = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
@@ -248,7 +269,7 @@ public sealed class DirectCompareViewModelTests
 
     private sealed class FakeSnapshotLoader : DBSync.Core.Snapshot.ISnapshotLoader
     {
-        public Task<DBSync.Core.Models.Snapshot> LoadAsync(Stream input, string password, CancellationToken cancellationToken = default) => Task.FromResult(new DBSync.Core.Models.Snapshot
+        public Task<DBSync.Core.Models.Snapshot> LoadAsync(Stream input, string password, bool includeFullData = true, bool includeFingerprints = true, CancellationToken cancellationToken = default) => Task.FromResult(new DBSync.Core.Models.Snapshot
         {
             Manifest = new DBSync.Core.Models.SnapshotManifest
             {

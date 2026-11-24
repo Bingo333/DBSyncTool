@@ -130,8 +130,13 @@ public static class Program
         var fingerprinter = sp.GetRequiredService<IDataFingerprinter>();
 
         Console.WriteLine("正在加载快照...");
-        await using var stream = File.OpenRead(snapshotPath);
-        var snapshot = await snapshotLoader.LoadAsync(stream, snapshotPassword);
+        Snapshot snapshot;
+        await using (var stream = File.OpenRead(snapshotPath))
+        {
+            // 只登记“哪些表包含数据”，行指纹在比对时逐表读取
+            snapshot = await snapshotLoader.LoadAsync(
+                stream, snapshotPassword, includeFullData: false, includeFingerprints: false);
+        }
 
         Console.WriteLine("正在读取目标库结构...");
         var targetTables = await schemaReader.ReadAllTablesAsync(conn);
@@ -142,6 +147,8 @@ public static class Program
         Console.WriteLine("正在比对数据...");
         var dataDiffs = new Dictionary<string, DataDiff>(StringComparer.OrdinalIgnoreCase);
         var targetMap = targetTables.ToDictionary(t => t.FullName, t => t, StringComparer.OrdinalIgnoreCase);
+        var tableDataReader = sp.GetRequiredService<ISnapshotTableDataReader>();
+        await using var snapshotSession = await tableDataReader.OpenAsync(snapshotPath, snapshotPassword);
 
         foreach (var table in snapshot.Tables.Values)
         {
@@ -149,7 +156,7 @@ public static class Program
             if (!snapshot.DataFingerprints.ContainsKey(table.FullName))
                 continue;
 
-            var snapshotRows = snapshot.DataFingerprints.TryGetValue(table.FullName, out var rows) ? rows : [];
+            var snapshotRows = await snapshotSession.ReadFingerprintsAsync(table.FullName);
             if (!targetMap.TryGetValue(table.FullName, out var targetTable) || !table.HasPrimaryKey || !targetTable.HasPrimaryKey)
             {
                 dataDiffs[table.FullName] = !table.HasPrimaryKey ? DataDiff.NoPrimaryKey : DataComparer.Compare([], snapshotRows, false);
@@ -230,20 +237,30 @@ public static class Program
         var sqlGenerator = sp.GetRequiredService<ISqlGenerator>();
         var fingerprinter = sp.GetRequiredService<IDataFingerprinter>();
 
-        await using var stream = File.OpenRead(snapshotPath);
-        var snapshot = await snapshotLoader.LoadAsync(stream, snapshotPassword);
+        Console.WriteLine("正在加载快照...");
+        Snapshot snapshot;
+        await using (var stream = File.OpenRead(snapshotPath))
+        {
+            // 只登记“哪些表包含数据”，行指纹与完整数据都在后续按表读取
+            snapshot = await snapshotLoader.LoadAsync(
+                stream, snapshotPassword, includeFullData: false, includeFingerprints: false);
+        }
+
         var targetTables = await schemaReader.ReadAllTablesAsync(conn);
         var schemaDiff = SchemaComparer.Compare(targetTables, snapshot.Tables.Values);
 
         var dataDiffs = new Dictionary<string, DataDiff>(StringComparer.OrdinalIgnoreCase);
         var targetMap = targetTables.ToDictionary(t => t.FullName, t => t, StringComparer.OrdinalIgnoreCase);
+        var tableDataReader = sp.GetRequiredService<ISnapshotTableDataReader>();
+        await using var snapshotSession = await tableDataReader.OpenAsync(snapshotPath, snapshotPassword);
+
         foreach (var table in snapshot.Tables.Values)
         {
             // 快照中未采集该表数据（仅结构导出），跳过数据比对
             if (!snapshot.DataFingerprints.ContainsKey(table.FullName))
                 continue;
 
-            var snapshotRows = snapshot.DataFingerprints.TryGetValue(table.FullName, out var rows) ? rows : [];
+            var snapshotRows = await snapshotSession.ReadFingerprintsAsync(table.FullName);
             if (!targetMap.TryGetValue(table.FullName, out var targetTable) || !table.HasPrimaryKey || !targetTable.HasPrimaryKey)
             {
                 dataDiffs[table.FullName] = !table.HasPrimaryKey ? DataDiff.NoPrimaryKey : DataComparer.Compare([], snapshotRows, false);
@@ -255,10 +272,42 @@ public static class Program
             dataDiffs[table.FullName] = DataComparer.Compare(targetRows, snapshotRows, false);
         }
 
-        var script = sqlGenerator.GenerateUpgradeScript(conn.DbType, schemaDiff, dataDiffs, snapshot.FullData, useTransaction);
+        var fullData = await LoadNeededFullDataAsync(snapshotSession, dataDiffs);
+        var script = sqlGenerator.GenerateUpgradeScript(conn.DbType, schemaDiff, dataDiffs, fullData, useTransaction);
         await File.WriteAllTextAsync(output, script, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
         Console.WriteLine($"脚本已保存：{output}");
         return 0;
+    }
+
+    /// <summary>
+    /// 按需读取快照中需要生成数据 DML 的表的完整行数据。
+    /// 当前脚本只产出 INSERT 语句，因此仅读取有新增行的表，其余表的数据不会被解压到内存。
+    /// </summary>
+    /// <param name="session">已打开的快照读取会话</param>
+    /// <param name="dataDiffs">数据差异结果</param>
+    /// <returns>表名 → 完整行数据</returns>
+    private static async Task<IReadOnlyDictionary<string, IReadOnlyList<IReadOnlyDictionary<string, string?>>>> LoadNeededFullDataAsync(
+        ISnapshotTableDataSession session,
+        IReadOnlyDictionary<string, DataDiff> dataDiffs)
+    {
+        var result = new Dictionary<string, IReadOnlyList<IReadOnlyDictionary<string, string?>>>(StringComparer.OrdinalIgnoreCase);
+        var neededTables = dataDiffs
+            .Where(kv => !kv.Value.Skipped && kv.Value.RowsToInsert.Count > 0)
+            .Select(kv => kv.Key)
+            .ToList();
+
+        if (neededTables.Count == 0)
+            return result;
+
+        Console.WriteLine($"正在按需读取快照数据：{neededTables.Count} 张表...");
+        foreach (var tableName in neededTables)
+        {
+            var rows = await session.ReadFullDataAsync(tableName);
+            if (rows.Count > 0)
+                result[tableName] = rows;
+        }
+
+        return result;
     }
 
     /// <summary>

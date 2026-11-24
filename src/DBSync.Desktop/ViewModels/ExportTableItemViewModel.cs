@@ -109,6 +109,11 @@ public sealed partial class ExportTableItemViewModel : ObservableObject
     public Func<ExportTableItemViewModel, Task<bool>>? ConfirmLargeExportAsync { get; init; }
 
     /// <summary>
+    /// 是否抑制大表导出确认弹窗（批量切换同步模式时使用，避免一次弹出多个确认框）
+    ///</summary>
+    public bool SuppressLargeExportConfirm { get; set; }
+
+    /// <summary>
     /// 防止 SyncData 回退时的递归标志
     ///</summary>
     private bool _isRevertingSyncData;
@@ -127,7 +132,9 @@ public sealed partial class ExportTableItemViewModel : ObservableObject
             return;
         }
 
-        if (value && HasPrimaryKey && (Table.EstimatedRowCount ?? 0) > RowCountWarningThreshold && ConfirmLargeExportAsync is not null)
+        if (value && !SuppressLargeExportConfirm && HasPrimaryKey
+            && (Table.EstimatedRowCount ?? 0) > RowCountWarningThreshold
+            && ConfirmLargeExportAsync is not null)
         {
             _ = ConfirmLargeExportIfNeededAsync();
         }

@@ -67,8 +67,9 @@ public sealed record Snapshot
     public required IReadOnlyDictionary<string, IReadOnlyList<RowHash>> DataFingerprints { get; init; }
 
     /// <summary>
-    /// 表名到完整行数据的映射（仅新增表选择了"结构+数据"时存在）
-    /// 每行数据为列名到字符串值的字典（null 表示该列为 NULL）
+    /// 表名到完整行数据的映射（导出时选择了“结构+数据”的表才有）。
+    /// 每行数据为列名到字符串值的字典（null 表示该列为 NULL）。
+    /// 桌面端与 CLI 加载快照时该集合为空，完整数据由 ISnapshotTableDataReader 按需读取。
     ///</summary>
     public required IReadOnlyDictionary<string, IReadOnlyList<IReadOnlyDictionary<string, string?>>> FullData { get; init; }
 }

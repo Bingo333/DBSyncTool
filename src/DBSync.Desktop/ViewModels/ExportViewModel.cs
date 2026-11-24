@@ -317,13 +317,41 @@ public partial class ExportViewModel : ObservableObject, IPageViewModel
     }
 
     /// <summary>
-    /// 当前筛选列表中的有主键表全部设置为结构+数据
+    /// 当前筛选列表中的有主键表全部设置为结构+数据。
+    /// 批量操作时不再逐表弹出“确认导出”对话框，避免一次叠出几十个确认框；
+    /// 大表只在状态栏和日志中提示，用户可在导出前自行取消勾选。
     ///</summary>
     [RelayCommand]
     private void SelectAllDataModes()
     {
+        var largeTables = new List<string>();
+
         foreach (var table in FilteredExportTables.Where(t => t.HasPrimaryKey))
-            table.SyncData = true;
+        {
+            if ((table.Table.EstimatedRowCount ?? 0) > table.RowCountWarningThreshold)
+                largeTables.Add(table.FullName);
+
+            table.SuppressLargeExportConfirm = true;
+            try
+            {
+                table.SyncData = true;
+            }
+            finally
+            {
+                table.SuppressLargeExportConfirm = false;
+            }
+        }
+
+        if (largeTables.Count == 0)
+        {
+            StatusText = "已将当前列表设为结构+数据";
+            LogSummary = "导出的表将同时包含结构和数据。";
+            return;
+        }
+
+        StatusText = $"已将当前列表设为结构+数据，其中 {largeTables.Count} 张表行数较大，导出耗时可能较长";
+        LogSummary = $"大表：{string.Join("、", largeTables.Take(5))}"
+            + (largeTables.Count > 5 ? $" 等 {largeTables.Count} 张" : string.Empty);
     }
 
     /// <summary>

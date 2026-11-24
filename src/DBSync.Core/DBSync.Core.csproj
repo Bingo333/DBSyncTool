@@ -13,4 +13,9 @@
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.11" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- 单元测试需要构造加密快照文件（SnapshotFileFormat 为 internal） -->
+    <InternalsVisibleTo Include="DBSync.Tests" />
+  </ItemGroup>
+
 </Project>

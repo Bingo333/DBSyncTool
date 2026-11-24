@@ -40,6 +40,7 @@ public static class ServiceCollectionExtensions
 
         services.AddSingleton<ISnapshotExporter, SnapshotExporter>();
         services.AddSingleton<ISnapshotLoader, SnapshotLoader>();
+        services.AddSingleton<ISnapshotTableDataReader, SnapshotTableDataReader>();
 
         services.AddSingleton<IScriptExecutor, ScriptExecutor>();
 

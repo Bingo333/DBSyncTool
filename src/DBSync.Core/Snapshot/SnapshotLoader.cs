@@ -34,16 +34,20 @@ public sealed class SnapshotLoader : ISnapshotLoader
     }
 
     /// <summary>
-    /// 解密并加载完整快照。
+    /// 解密并加载快照。
     /// </summary>
     /// <param name="inputStream">.dbsync 文件流</param>
     /// <param name="password">解密密码</param>
+    /// <param name="includeFullData">是否同时载入完整行数据（大快照建议传 false，按需读取）</param>
+    /// <param name="includeFingerprints">是否同时载入行指纹（大快照建议传 false，比对时按表读取）</param>
     /// <param name="cancellationToken">取消令牌</param>
     /// <returns>快照对象</returns>
     /// <exception cref="InvalidOperationException">密码错误或文件损坏时抛出</exception>
     public async Task<SnapshotModel> LoadAsync(
         Stream inputStream,
         string password,
+        bool includeFullData = true,
+        bool includeFingerprints = true,
         CancellationToken cancellationToken = default)
     {
         try
@@ -66,15 +70,22 @@ public sealed class SnapshotLoader : ISnapshotLoader
             foreach (var entry in archive.Entries.Where(e => e.FullName.StartsWith("data_fingerprint/", StringComparison.OrdinalIgnoreCase)))
             {
                 var tableName = Path.GetFileNameWithoutExtension(entry.Name);
-                fingerprints[tableName] = await ReadFingerprintsAsync(entry, cancellationToken);
+
+                // 不载入指纹时只登记“该表有数据”，行数据由调用方按需读取，避免一次性构造海量对象
+                fingerprints[tableName] = includeFingerprints
+                    ? await ReadFingerprintsAsync(entry, cancellationToken)
+                    : [];
             }
 
-            foreach (var entry in archive.Entries.Where(e => e.FullName.StartsWith("data_full/", StringComparison.OrdinalIgnoreCase)))
+            if (includeFullData)
             {
-                var tableName = entry.Name.EndsWith(".csv.gz", StringComparison.OrdinalIgnoreCase)
-                    ? entry.Name[..^".csv.gz".Length]
-                    : Path.GetFileNameWithoutExtension(entry.Name);
-                fullData[tableName] = await ReadFullDataAsync(entry, cancellationToken);
+                foreach (var entry in archive.Entries.Where(e => e.FullName.StartsWith("data_full/", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var tableName = entry.Name.EndsWith(".csv.gz", StringComparison.OrdinalIgnoreCase)
+                        ? entry.Name[..^".csv.gz".Length]
+                        : Path.GetFileNameWithoutExtension(entry.Name);
+                    fullData[tableName] = await ReadFullDataAsync(entry, cancellationToken);
+                }
             }
 
             return new SnapshotModel
@@ -125,7 +136,7 @@ public sealed class SnapshotLoader : ISnapshotLoader
     /// <param name="entry">ZIP 条目</param>
     /// <param name="cancellationToken">取消令牌</param>
     /// <returns>行指纹列表</returns>
-    private static async Task<IReadOnlyList<RowHash>> ReadFingerprintsAsync(ZipArchiveEntry entry, CancellationToken cancellationToken)
+    internal static async Task<IReadOnlyList<RowHash>> ReadFingerprintsAsync(ZipArchiveEntry entry, CancellationToken cancellationToken)
     {
         var rows = new List<RowHash>();
         await using var stream = entry.Open();
@@ -193,7 +204,7 @@ public sealed class SnapshotLoader : ISnapshotLoader
     /// <param name="entry">ZIP 条目</param>
     /// <param name="cancellationToken">取消令牌</param>
     /// <returns>完整行数据</returns>
-    private static async Task<IReadOnlyList<IReadOnlyDictionary<string, string?>>> ReadFullDataAsync(
+    internal static async Task<IReadOnlyList<IReadOnlyDictionary<string, string?>>> ReadFullDataAsync(
         ZipArchiveEntry entry,
         CancellationToken cancellationToken)
     {
