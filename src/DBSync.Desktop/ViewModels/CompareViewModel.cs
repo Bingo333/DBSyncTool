@@ -111,6 +111,18 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
         = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// 本次参与比对的当前库表结构，表全名 → 表模型（用于反向比对时生成 DML）
+    /// </summary>
+    private IReadOnlyDictionary<string, TableModel> _currentCompareTables
+        = new Dictionary<string, TableModel>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 反向比对（交换方向）时，当前库中新增行的完整数据，表全名 → 行数据列表
+    /// </summary>
+    private readonly Dictionary<string, IReadOnlyList<IReadOnlyDictionary<string, string?>>> _databaseInsertRows
+        = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// 批量同步节点状态时的刷新抑制标记
     ///</summary>
     private bool _suppressNodeRefresh;
@@ -215,6 +227,13 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
     ///</summary>
     [ObservableProperty]
     private ConnectionItemViewModel? selectedCompareConnection;
+
+    /// <summary>
+    /// 是否交换比对方向：默认以快照为基准（快照 → 数据库），
+    /// 交换后以当前库为基准（数据库 → 快照），生成的脚本用于把快照来源库更新为当前库的样子
+    ///</summary>
+    [ObservableProperty]
+    private bool isSwapped;
 
     /// <summary>
     /// 是否正在加载数据库列表
@@ -574,6 +593,7 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
             _loadedDataDiffs.Clear();
             _targetChangedRows.Clear();
             _snapshotFullData.Clear();
+            _databaseInsertRows.Clear();
             _comparedSnapshotTables = [];
 
             if (SnapshotCompareTables.Count == 0)
@@ -598,39 +618,60 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
                 return;
             }
 
-            _loadedSchemaDiff = SchemaComparer.Compare(selectedSnapshotTables, selectedCurrentTables, FilterOptions);
-            BuildSchemaPreview(_loadedSchemaDiff);
-
             var currentTableMap = selectedCurrentTables.ToDictionary(t => t.FullName, t => t, StringComparer.OrdinalIgnoreCase);
             var snapshotTables = selectedSnapshotTables.OrderBy(t => t.FullName).ToList();
             _comparedSnapshotTables = snapshotTables;
+            _currentCompareTables = currentTableMap;
+
+            // 正向：以快照为基准（快照 → 数据库）；反向：以当前库为基准（数据库 → 快照）
+            _loadedSchemaDiff = IsSwapped
+                ? SchemaComparer.Compare(selectedCurrentTables, selectedSnapshotTables, FilterOptions)
+                : SchemaComparer.Compare(selectedSnapshotTables, selectedCurrentTables, FilterOptions);
+            BuildSchemaPreview(_loadedSchemaDiff);
+
+            // 反向比对时，仅当前库存在的表也要参与数据比对（快照侧视为空）
+            var compareTables = IsSwapped
+                ? snapshotTables
+                    .Concat(selectedCurrentTables.Where(t => !_loadedSnapshot.Tables.ContainsKey(t.FullName)))
+                    .OrderBy(t => t.FullName)
+                    .ToList()
+                : snapshotTables;
 
             // 整个比对过程只打开一次快照，逐表读取指纹，用完即弃，内存只占用单张表的数据
             await using var snapshotSession = await OpenSnapshotSessionAsync();
 
-            for (var i = 0; i < snapshotTables.Count; i++)
+            for (var i = 0; i < compareTables.Count; i++)
             {
-                var table = snapshotTables[i];
-                CompareProgress = snapshotTables.Count == 0 ? 0 : (i + 1) * 100 / snapshotTables.Count;
-                CompareProgressText = $"正在比对 {i + 1}/{snapshotTables.Count}：{table.FullName}";
+                var table = compareTables[i];
+                CompareProgress = compareTables.Count == 0 ? 0 : (i + 1) * 100 / compareTables.Count;
+                CompareProgressText = $"正在比对 {i + 1}/{compareTables.Count}：{table.FullName}";
 
-                // 快照中未采集该表数据（仅结构导出），跳过数据比对
-                if (!_loadedSnapshot.DataFingerprints.ContainsKey(table.FullName))
+                var snapshotHasTable = _loadedSnapshot.Tables.ContainsKey(table.FullName);
+                var snapshotHasData = _loadedSnapshot.DataFingerprints.ContainsKey(table.FullName);
+                var currentHasTable = currentTableMap.TryGetValue(table.FullName, out var currentTable);
+
+                // 两侧都有该表但快照未采集数据（仅结构导出），跳过数据比对
+                if (snapshotHasTable && currentHasTable && !snapshotHasData)
                     continue;
 
-                var snapshotRows = snapshotSession is null
-                    ? _loadedSnapshot.DataFingerprints.GetValueOrDefault(table.FullName) ?? []
-                    : await snapshotSession.ReadFingerprintsAsync(table.FullName, CancellationToken.None);
+                var snapshotRows = snapshotHasData
+                    ? snapshotSession is null
+                        ? _loadedSnapshot.DataFingerprints.GetValueOrDefault(table.FullName) ?? []
+                        : await snapshotSession.ReadFingerprintsAsync(table.FullName, CancellationToken.None)
+                    : [];
 
-                if (!currentTableMap.TryGetValue(table.FullName, out var currentTable))
+                if (!currentHasTable)
                 {
                     _loadedDataDiffs[table.FullName] = table.HasPrimaryKey
-                        ? DataComparer.Compare([], snapshotRows, false)
+                        ? IsSwapped
+                            ? DataComparer.Compare(snapshotRows, [], false)   // 反向：快照行全部待删除
+                            : DataComparer.Compare([], snapshotRows, false)   // 正向：快照行全部待新增
                         : DataDiff.NoPrimaryKey;
                     continue;
                 }
 
-                if (!table.HasPrimaryKey || !currentTable.HasPrimaryKey)
+                var currentTableModel = currentTable!;
+                if ((snapshotHasTable && !table.HasPrimaryKey) || !currentTableModel.HasPrimaryKey)
                 {
                     _loadedDataDiffs[table.FullName] = DataDiff.NoPrimaryKey;
                     continue;
@@ -638,21 +679,26 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
 
                 var currentRows = new List<RowHash>();
                 var currentRow = 0L;
-                await foreach (var row in _fingerprinter.ReadRowHashesAsync(connection, currentTable, cancellationToken: CancellationToken.None))
+                await foreach (var row in _fingerprinter.ReadRowHashesAsync(connection, currentTableModel, cancellationToken: CancellationToken.None))
                 {
                     currentRows.Add(row);
                     currentRow++;
-                    CompareProgressText = $"正在比对 {i + 1}/{snapshotTables.Count}：{table.FullName}，当前行 {currentRow}";
+                    CompareProgressText = $"正在比对 {i + 1}/{compareTables.Count}：{table.FullName}，当前行 {currentRow}";
                 }
 
-                _loadedDataDiffs[table.FullName] = DataComparer.Compare(currentRows, snapshotRows, false);
-                await LoadTargetChangedRowsAsync(connection, currentTable, _loadedDataDiffs[table.FullName]);
+                _loadedDataDiffs[table.FullName] = IsSwapped
+                    ? DataComparer.Compare(snapshotRows, currentRows, false)
+                    : DataComparer.Compare(currentRows, snapshotRows, false);
+
+                await LoadTargetChangedRowsAsync(connection, currentTableModel, _loadedDataDiffs[table.FullName]);
+                if (IsSwapped)
+                    await LoadDatabaseInsertRowsAsync(connection, currentTableModel, _loadedDataDiffs[table.FullName]);
             }
 
             // 只为需要生成 DML 的表读取快照完整数据，避免大快照整体载入内存
-            await LoadSnapshotFullDataAsync(snapshotSession, selectedSnapshotTables);
+            await LoadSnapshotFullDataAsync(snapshotSession, compareTables);
 
-            BuildDataPreview(_loadedDataDiffs, selectedSnapshotTables);
+            BuildDataPreview(_loadedDataDiffs, compareTables);
             RebuildAllDiffNodes();
             CompareProgress = 100;
             CompareProgressText = "比对完成";
@@ -700,6 +746,108 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
     }
 
     /// <summary>
+    /// 反向比对时读取当前库中新增行的完整数据，作为 INSERT 语句的取值来源。
+    /// </summary>
+    /// <param name="connection">当前库连接</param>
+    /// <param name="table">当前库表结构</param>
+    /// <param name="diff">数据差异</param>
+    private async Task LoadDatabaseInsertRowsAsync(DatabaseConnection connection, TableModel table, DataDiff diff)
+    {
+        if (diff.Skipped || diff.RowsToInsert.Count == 0)
+            return;
+
+        try
+        {
+            var rows = await DataRowLookup.ReadByPrimaryKeysAsync(
+                _fullRowReader, connection, table, diff.RowsToInsert, CancellationToken.None);
+
+            if (rows.Count > 0)
+                _databaseInsertRows[table.FullName] = rows.Values.ToList();
+        }
+        catch (Exception ex)
+        {
+            _databaseInsertRows.Remove(table.FullName);
+            Log.Warning(ex, "读取 {Table} 当前库新增行数据失败，INSERT 将缺少字段值", table.FullName);
+        }
+    }
+
+    /// <summary>
+    /// 当前比对方向下用于生成 DML 的表结构：正向取快照表，反向取当前库表。
+    /// </summary>
+    /// <param name="tableName">表全名</param>
+    /// <returns>表结构，取不到时返回 null</returns>
+    private TableModel? ResolveDmlTable(string tableName)
+    {
+        if (IsSwapped)
+            return _currentCompareTables.GetValueOrDefault(tableName)
+                   ?? _loadedSnapshot?.Tables.GetValueOrDefault(tableName);
+
+        return _loadedSnapshot?.Tables.GetValueOrDefault(tableName);
+    }
+
+    /// <summary>
+    /// 当前比对方向下新增行的完整数据：正向来自快照，反向来自当前库。
+    /// </summary>
+    /// <param name="table">表结构</param>
+    /// <param name="tableName">表全名</param>
+    /// <param name="diff">数据差异</param>
+    /// <returns>可生成 INSERT 的行数据</returns>
+    private IReadOnlyList<IReadOnlyDictionary<string, string?>> ResolveInsertRows(
+        TableModel table,
+        string tableName,
+        DataDiff diff)
+    {
+        return IsSwapped
+            ? SqlGeneratorRows.ResolveRowsToInsert(table, diff, _databaseInsertRows, tableName)
+            : SqlGeneratorRows.ResolveRowsToInsert(table, diff, _snapshotFullData);
+    }
+
+    /// <summary>
+    /// 当前比对方向下变更行的新值与旧值：正向新值来自快照、旧值来自当前库，反向相反。
+    /// </summary>
+    /// <param name="table">表结构</param>
+    /// <param name="tableName">表全名</param>
+    /// <param name="diff">数据差异</param>
+    /// <returns>可生成 UPDATE 的行数据、用于逐列比对的旧值、以及缺失完整数据的行数</returns>
+    private (IReadOnlyList<IReadOnlyDictionary<string, string?>> Rows,
+        IReadOnlyDictionary<string, IReadOnlyDictionary<string, string?>>? ComparisonRows,
+        int MissingCount) ResolveUpdateRows(TableModel table, string tableName, DataDiff diff)
+    {
+        if (!IsSwapped)
+        {
+            var (forwardRows, forwardMissing) = SqlGeneratorRows.ResolveRowsForUpdate(table, diff, _snapshotFullData);
+            return (forwardRows, _targetChangedRows.GetValueOrDefault(tableName), forwardMissing);
+        }
+
+        var databaseRows = new Dictionary<string, IReadOnlyList<IReadOnlyDictionary<string, string?>>>(StringComparer.OrdinalIgnoreCase);
+        if (_targetChangedRows.TryGetValue(tableName, out var changedRows))
+            databaseRows[tableName] = changedRows.Values.ToList();
+
+        var (rows, missingCount) = SqlGeneratorRows.ResolveRowsForUpdate(table, diff, databaseRows, tableName);
+        return (rows, BuildRowMap(table, _snapshotFullData.GetValueOrDefault(tableName)), missingCount);
+    }
+
+    /// <summary>
+    /// 把行数据列表转换成“主键字符串 → 行数据”的映射。
+    /// </summary>
+    /// <param name="table">表结构</param>
+    /// <param name="rows">行数据列表</param>
+    /// <returns>主键字符串到行数据的映射，无数据时返回 null</returns>
+    private static IReadOnlyDictionary<string, IReadOnlyDictionary<string, string?>>? BuildRowMap(
+        TableModel table,
+        IReadOnlyList<IReadOnlyDictionary<string, string?>>? rows)
+    {
+        if (rows is null || rows.Count == 0)
+            return null;
+
+        var map = new Dictionary<string, IReadOnlyDictionary<string, string?>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in rows)
+            map[SqlGeneratorRows.BuildPrimaryKeyString(table, row)] = row;
+
+        return map;
+    }
+
+    /// <summary>
     /// 打开快照按表读取会话；未设置快照路径或文件不存在时返回 null。
     /// </summary>
     /// <returns>快照读取会话，可为 null</returns>
@@ -730,7 +878,9 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
         var neededTables = snapshotTables
             .Where(table => _loadedDataDiffs.TryGetValue(table.FullName, out var diff)
                             && !diff.Skipped
-                            && (diff.RowsToInsert.Count > 0 || diff.ChangedRows.Count > 0))
+                            && (IsSwapped
+                                ? diff.ChangedRows.Count > 0                      // 反向：快照数据用于 UPDATE 的旧值
+                                : diff.RowsToInsert.Count > 0 || diff.ChangedRows.Count > 0))
             .Select(table => table.FullName)
             .ToList();
 
@@ -874,13 +1024,13 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
             if (!_loadedDataDiffs.TryGetValue(tableName, out var dataDiff) || dataDiff.Skipped)
                 continue;
 
-            var table = _loadedSnapshot!.Tables.GetValueOrDefault(tableName);
+            var table = ResolveDmlTable(tableName);
             if (table is null)
                 continue;
 
             if (node.GenerateInsert && dataDiff.RowsToInsert.Count > 0)
             {
-                var rows = SqlGeneratorRows.ResolveRowsToInsert(table, dataDiff, _snapshotFullData);
+                var rows = ResolveInsertRows(table, tableName, dataDiff);
                 sb.AppendLine($"-- {tableName} 数据新增 {dataDiff.RowsToInsert.Count} 行");
                 foreach (var sql in _sqlGenerator.GenerateInsertStatements(dbType, table, rows, ExcludeIdentityColumns))
                 {
@@ -1012,11 +1162,11 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
 
             if (_loadedDataDiffs.TryGetValue(tableName, out var dataDiff) && !dataDiff.Skipped)
             {
-                var table = _loadedSnapshot.Tables.GetValueOrDefault(tableName);
+                var table = ResolveDmlTable(tableName);
 
                 if (value.GenerateInsert && dataDiff.RowsToInsert.Count > 0 && table is not null)
                 {
-                    var rows = SqlGeneratorRows.ResolveRowsToInsert(table, dataDiff, _snapshotFullData);
+                    var rows = ResolveInsertRows(table, tableName, dataDiff);
                     sb.AppendLine($"-- {tableName} 数据新增 {dataDiff.RowsToInsert.Count} 行");
                     sb.AppendLine(string.Join(Environment.NewLine, _sqlGenerator.GenerateInsertStatements(dbType, table, rows, ExcludeIdentityColumns)));
                 }
@@ -1061,6 +1211,8 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
         _loadedDataDiffs.Clear();
         _targetChangedRows.Clear();
         _snapshotFullData.Clear();
+        _databaseInsertRows.Clear();
+        _currentCompareTables = new Dictionary<string, TableModel>(StringComparer.OrdinalIgnoreCase);
         _comparedSnapshotTables = [];
         _ = LoadCompareDatabasesAsync();
     }
@@ -1107,6 +1259,59 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
             SelectedCompareConnection.Database = value;
             StatusText = $"已切换到数据库：{value}";
         }
+    }
+
+    /// <summary>
+    /// 当前比对方向描述
+    ///</summary>
+    public string CompareDirectionText => IsSwapped ? "数据库 → 快照" : "快照 → 数据库";
+
+    /// <summary>
+    /// 比对摘要面板显示的方向说明
+    ///</summary>
+    public string CompareDirectionDisplayText => $"比对方向：{CompareDirectionText}";
+
+    /// <summary>
+    /// 交换快照与数据库的比对方向
+    ///</summary>
+    [RelayCommand]
+    private void SwapCompareDirection() => IsSwapped = !IsSwapped;
+
+    partial void OnIsSwappedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(CompareDirectionText));
+        OnPropertyChanged(nameof(CompareDirectionDisplayText));
+        ClearCompareResults();
+        StatusText = value
+            ? "已交换方向：以当前库为基准，生成的脚本用于把快照来源库更新为当前库的样子，请重新开始比对"
+            : "已恢复方向：以快照为基准，请重新开始比对";
+    }
+
+    /// <summary>
+    /// 清空比对结果，交换方向或切换连接后需要重新比对
+    /// </summary>
+    private void ClearCompareResults()
+    {
+        CompareSchemaNodes.Clear();
+        CompareDataSummaries.Clear();
+        DifferentSchemaNodes.Clear();
+        OnlySourceSchemaNodes.Clear();
+        OnlyTargetSchemaNodes.Clear();
+        IdenticalSchemaNodes.Clear();
+        DataDiffSchemaNodes.Clear();
+        AllDiffSchemaNodes.Clear();
+        SelectedDiffItem = null;
+        SelectedDiffSqlText = string.Empty;
+        _loadedSchemaDiff = null;
+        _loadedDataDiffs.Clear();
+        _targetChangedRows.Clear();
+        _snapshotFullData.Clear();
+        _databaseInsertRows.Clear();
+        _currentCompareTables = new Dictionary<string, TableModel>(StringComparer.OrdinalIgnoreCase);
+        _comparedSnapshotTables = [];
+        CompareSummaryText = "尚未比对";
+        CompareProgress = 0;
+        CompareProgressText = "未开始";
     }
 
     [RelayCommand]
@@ -1433,17 +1638,19 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
                 ? current
                 : DataDiff.Empty;
 
-            // 快照里没有该表的数据指纹，说明导出时选择的是“仅结构”，这里必须明确提示，否则看起来像“数据完全一致”
+            // 快照里有该表但没有数据指纹，说明导出时选择的是“仅结构”，这里必须明确提示，否则看起来像“数据完全一致”
+            var snapshotHasTable = _loadedSnapshot?.Tables.ContainsKey(table.FullName) == true;
             var snapshotHasData = _loadedSnapshot?.DataFingerprints.ContainsKey(table.FullName) == true;
+            var missingSnapshotData = snapshotHasTable && !snapshotHasData;
             var summary = diff.Skipped
                 ? "⚠ 已跳过数据比对"
-                : !snapshotHasData
+                : missingSnapshotData
                     ? "⚠ 快照未包含该表数据（导出时选择“仅结构”）"
                     : $"新增 {diff.RowsToInsert.Count} 行，删除 {diff.DeletedRows.Count} 行，变更 {diff.ChangedRows.Count} 行";
             var sqlPreview = BuildDataSqlPreview(table, diff);
 
             var hasDiff = diff.RowsToInsert.Count > 0 || diff.DeletedRows.Count > 0 || diff.ChangedRows.Count > 0;
-            var dataCategory = diff.Skipped || !snapshotHasData
+            var dataCategory = diff.Skipped || missingSnapshotData
                 ? DiffCategory.Identical
                 : (hasDiff ? DiffCategory.Different : DiffCategory.Identical);
 
@@ -1451,7 +1658,7 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
             {
                 TableName = table.FullName,
                 SummaryText = summary,
-                IsSkipped = diff.Skipped || !snapshotHasData,
+                IsSkipped = diff.Skipped || missingSnapshotData,
                 RowsToInsert = diff.RowsToInsert.Count,
                 DeletedRows = diff.DeletedRows.Count,
                 ChangedRows = diff.ChangedRows.Count,
@@ -1662,11 +1869,11 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
 
                 if (_loadedDataDiffs.TryGetValue(tableName, out var dataDiff) && !dataDiff.Skipped)
                 {
-                    var table = _loadedSnapshot.Tables.GetValueOrDefault(tableName);
+                    var table = ResolveDmlTable(tableName);
 
                     if (node.GenerateInsert && dataDiff.RowsToInsert.Count > 0 && table is not null)
                     {
-                        var rows = SqlGeneratorRows.ResolveRowsToInsert(table, dataDiff, _snapshotFullData);
+                        var rows = ResolveInsertRows(table, tableName, dataDiff);
                         var insertSql = _sqlGenerator.GenerateInsertStatements(dbType, table, rows, ExcludeIdentityColumns);
                         sb.AppendLine($"-- {tableName} 数据新增 {dataDiff.RowsToInsert.Count} 行");
                         sb.AppendLine(string.Join(Environment.NewLine, insertSql));
@@ -1722,8 +1929,9 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
             return string.Empty;
 
         var dbType = SelectedCompareConnection?.ToDatabaseConnection()?.DbType ?? _loadedSnapshot.Manifest.DbType;
-        var rows = SqlGeneratorRows.ResolveRowsToInsert(table, diff, _snapshotFullData);
-        return string.Join(Environment.NewLine, _sqlGenerator.GenerateInsertStatements(dbType, table, rows, ExcludeIdentityColumns));
+        var dmlTable = ResolveDmlTable(table.FullName) ?? table;
+        var rows = ResolveInsertRows(dmlTable, table.FullName, diff);
+        return string.Join(Environment.NewLine, _sqlGenerator.GenerateInsertStatements(dbType, dmlTable, rows, ExcludeIdentityColumns));
     }
 
     /// <summary>
@@ -1738,15 +1946,14 @@ public partial class CompareViewModel : ObservableObject, IPageViewModel
     /// <returns>UPDATE 语句块文本（含注释）</returns>
     private string BuildUpdateSqlBlock(DatabaseType dbType, string tableName, TableModel table, DataDiff dataDiff)
     {
-        var (rows, missingCount) = SqlGeneratorRows.ResolveRowsForUpdate(table, dataDiff, _snapshotFullData);
+        var (rows, comparisonRows, missingCount) = ResolveUpdateRows(table, tableName, dataDiff);
 
-        // 逐列比对当前库取值，只保留真正有差异的字段
-        var targetRows = _targetChangedRows.GetValueOrDefault(tableName);
-        var updateRows = SqlGeneratorRows.BuildChangedColumnRows(table, rows, targetRows);
+        // 逐列比对两侧取值，只保留真正有差异的字段
+        var updateRows = SqlGeneratorRows.BuildChangedColumnRows(table, rows, comparisonRows);
         var lines = new List<string>();
 
-        if (rows.Count > 0 && targetRows is null)
-            lines.Add($"-- 提示：未读取到 {tableName} 当前库行数据，本次按整行字段更新");
+        if (rows.Count > 0 && comparisonRows is null)
+            lines.Add($"-- 提示：未读取到 {tableName} 比对所需的行数据，本次按整行字段更新");
 
         if (updateRows.Count > 0)
         {

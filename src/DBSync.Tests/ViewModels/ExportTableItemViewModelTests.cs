@@ -19,6 +19,38 @@ public class ExportTableItemViewModelTests
         { EstimatedRowCount = 200_000 };
 
     [Fact]
+    public void ApplyDefaultSyncData_TableWithPrimaryKey_DefaultsToSchemaAndData()
+    {
+        var confirmCalled = false;
+        var item = new ExportTableItemViewModel(LargeTable())
+        {
+            RowCountWarningThreshold = 1_000,
+            ConfirmLargeExportAsync = _ =>
+            {
+                confirmCalled = true;
+                return Task.FromResult(true);
+            }
+        };
+
+        item.ApplyDefaultSyncData();
+
+        Assert.True(item.SyncData);
+        Assert.Equal("结构+数据", item.SyncModeText);
+        Assert.False(confirmCalled);
+    }
+
+    [Fact]
+    public void ApplyDefaultSyncData_TableWithoutPrimaryKey_StaysSchemaOnly()
+    {
+        var item = new ExportTableItemViewModel(TableModelFactory.NoPrimaryKey("Logs"));
+
+        item.ApplyDefaultSyncData();
+
+        Assert.False(item.SyncData);
+        Assert.Equal("无主键", item.SyncModeText);
+    }
+
+    [Fact]
     public void SyncData_WhenConfirmSuppressed_DoesNotAskForConfirmation()
     {
         var confirmCalled = false;

@@ -170,6 +170,23 @@ public sealed partial class ExportTableItemViewModel : ObservableObject
     }
 
     /// <summary>
+    /// 按默认导出模式初始化：有主键的表默认“结构+数据”，无主键的表只能是“仅结构”。
+    /// 默认值设置不弹大表确认框（用户可在导出前手动改回“仅结构”）。
+    /// </summary>
+    public void ApplyDefaultSyncData()
+    {
+        SuppressLargeExportConfirm = true;
+        try
+        {
+            SyncData = HasPrimaryKey;
+        }
+        finally
+        {
+            SuppressLargeExportConfirm = false;
+        }
+    }
+
+    /// <summary>
     /// 切换当前表的勾选状态
     ///</summary>
     [RelayCommand]

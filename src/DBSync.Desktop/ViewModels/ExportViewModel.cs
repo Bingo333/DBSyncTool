@@ -58,6 +58,11 @@ public partial class ExportViewModel : ObservableObject, IPageViewModel
     private bool _suppressDefaultFileNameUpdate;
 
     /// <summary>
+    /// 数据库列表加载序号，用于丢弃过期的异步结果
+    /// </summary>
+    private int _databaseLoadVersion;
+
+    /// <summary>
     /// 当前状态栏文本
     ///</summary>
     [ObservableProperty]
@@ -271,6 +276,8 @@ public partial class ExportViewModel : ObservableObject, IPageViewModel
                     RowCountWarningThreshold = ParseRowCountWarningThreshold(),
                     ConfirmLargeExportAsync = ConfirmLargeExportAsync
                 };
+                // 默认导出“结构+数据”，无主键的表自动保持“仅结构”
+                item.ApplyDefaultSyncData();
                 // 一万条以下的表自动勾选
                 if (table.EstimatedRowCount is not null and < 10_000)
                     item.IsSelected = true;
@@ -549,10 +556,11 @@ public partial class ExportViewModel : ObservableObject, IPageViewModel
 
     partial void OnSelectedConnectionChanged(ConnectionItemViewModel? value)
     {
-        if (_suppressDefaultFileNameUpdate)
-            return;
+        // 构造阶段会抑制默认文件名的联动，但数据库列表必须照常加载，
+        // 否则首次打开页面时“选择数据库”会一直是空白
+        if (!_suppressDefaultFileNameUpdate)
+            ExportFileName = CreateDefaultFileName(value?.Name);
 
-        ExportFileName = CreateDefaultFileName(value?.Name);
         _ = LoadDatabasesForConnectionAsync();
     }
 
@@ -561,6 +569,7 @@ public partial class ExportViewModel : ObservableObject, IPageViewModel
     ///</summary>
     private async Task LoadDatabasesForConnectionAsync()
     {
+        var version = ++_databaseLoadVersion;
         AllDatabases.Clear();
         SelectedDatabaseName = null;
 
@@ -572,6 +581,11 @@ public partial class ExportViewModel : ObservableObject, IPageViewModel
         {
             IsLoadingDatabases = true;
             var databases = await _schemaReader.ListDatabasesAsync(conn);
+
+            // 期间又切换了连接，丢弃本次过期结果，避免列表重复或错乱
+            if (version != _databaseLoadVersion)
+                return;
+
             foreach (var db in databases)
                 AllDatabases.Add(db);
             SelectedDatabaseName = AllDatabases.FirstOrDefault(
@@ -584,7 +598,8 @@ public partial class ExportViewModel : ObservableObject, IPageViewModel
         }
         finally
         {
-            IsLoadingDatabases = false;
+            if (version == _databaseLoadVersion)
+                IsLoadingDatabases = false;
         }
     }
 
@@ -596,7 +611,10 @@ public partial class ExportViewModel : ObservableObject, IPageViewModel
         if (SelectedConnection is not null && !string.IsNullOrEmpty(value))
         {
             SelectedConnection.Database = value;
-            StatusText = $"已切换到数据库：{value}";
+
+            // 自动回填（加载列表时）不提示，避免启动时状态栏被覆盖
+            if (!IsLoadingDatabases)
+                StatusText = $"已切换到数据库：{value}";
         }
     }
 

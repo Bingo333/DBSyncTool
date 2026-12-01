@@ -16,18 +16,19 @@
           <TextBlock Text="加载比对" Classes="page-title"/>
           <TextBlock Text="将快照文件与目标数据库进行结构与数据比对,生成可执行的 SQL 脚本" Classes="page-subtitle"/>
         </StackPanel>
-        <Grid Grid.Row="1" ColumnDefinitions="2*,Auto,*,Auto,*,Auto,Auto,Auto" ColumnSpacing="6">
+        <Grid Grid.Row="1" ColumnDefinitions="2*,Auto,Auto,*,Auto,*,Auto,Auto,Auto" ColumnSpacing="6">
           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="4">
             <TextBox PlaceholderText="快照文件路径" input:InputMethod.IsInputMethodEnabled="False" Text="{Binding CompareSnapshotPath, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" FontFamily="Consolas, Menlo, monospace" FontSize="12"/>
             <Button Grid.Column="1" Content="浏览" Classes="ghost" Command="{Binding BrowseSnapshotCommand}"/>
           </Grid>
           <Button Grid.Column="1" Content="加载快照" Classes="secondary" Command="{Binding LoadSnapshotCommand}"/>
-          <TextBox Grid.Column="2" IsVisible="False" PlaceholderText="快照密码（可不填）" PasswordChar="●" input:InputMethod.IsInputMethodEnabled="False" Text="{Binding ComparePassword, Mode=TwoWay, UpdateSourceTrigger=LostFocus}"/>
-          <ComboBox Grid.Column="3" ItemsSource="{Binding CompareConnections}" SelectedItem="{Binding SelectedCompareConnection}" DisplayMemberBinding="{Binding ComboDisplayText}"/>
-          <AutoCompleteBox Grid.Column="4" ItemsSource="{Binding AllCompareDatabases}" SelectedItem="{Binding SelectedCompareDatabaseName}" FilterMode="Contains" MinimumPrefixLength="0" IsTextCompletionEnabled="True" PlaceholderText="选择数据库" MaxDropDownHeight="300" FontSize="13" IsEnabled="{Binding !!AllCompareDatabases.Count}" HorizontalAlignment="Stretch"/>
-          <Button Grid.Column="5" Content="加载表" Classes="secondary" Command="{Binding LoadCompareTablesCommand}"/>
-          <Button Grid.Column="6" Content="开始比对" Classes="primary" Command="{Binding RunCompareCommand}"/>
-          <Button Grid.Column="7" Content="生成脚本" Classes="success" Command="{Binding GenerateUpgradeScriptCommand}"/>
+          <Button Grid.Column="2" Content="⇄ 交换" Classes="ghost" Command="{Binding SwapCompareDirectionCommand}" ToolTip.Tip="交换比对方向：快照 ↔ 当前数据库（交换后脚本用于把快照来源库更新为当前库的样子）"/>
+          <TextBox Grid.Column="3" IsVisible="False" PlaceholderText="快照密码（可不填）" PasswordChar="●" input:InputMethod.IsInputMethodEnabled="False" Text="{Binding ComparePassword, Mode=TwoWay, UpdateSourceTrigger=LostFocus}"/>
+          <ComboBox Grid.Column="4" ItemsSource="{Binding CompareConnections}" SelectedItem="{Binding SelectedCompareConnection}" DisplayMemberBinding="{Binding ComboDisplayText}"/>
+          <AutoCompleteBox Grid.Column="5" ItemsSource="{Binding AllCompareDatabases}" SelectedItem="{Binding SelectedCompareDatabaseName}" FilterMode="Contains" MinimumPrefixLength="0" IsTextCompletionEnabled="True" PlaceholderText="选择数据库" MaxDropDownHeight="300" FontSize="13" IsEnabled="{Binding !!AllCompareDatabases.Count}" HorizontalAlignment="Stretch"/>
+          <Button Grid.Column="6" Content="加载表" Classes="secondary" Command="{Binding LoadCompareTablesCommand}"/>
+          <Button Grid.Column="7" Content="开始比对" Classes="primary" Command="{Binding RunCompareCommand}"/>
+          <Button Grid.Column="8" Content="生成脚本" Classes="success" Command="{Binding GenerateUpgradeScriptCommand}"/>
         </Grid>
       </Grid>
     </Border>
@@ -158,6 +159,7 @@
           </Border>
           <ScrollViewer Grid.Row="1">
             <StackPanel Spacing="6" Margin="8">
+              <TextBlock Text="{Binding CompareDirectionDisplayText}" FontSize="11" FontWeight="Medium" Foreground="{DynamicResource Ink700}" TextWrapping="Wrap"/>
               <TextBlock Text="{Binding CompareSnapshotMetaText}" FontSize="11" Foreground="{DynamicResource Ink700}" TextWrapping="Wrap"/>
               <TextBlock Text="{Binding ComparePasswordHint}" FontSize="10" Foreground="{DynamicResource Ink400}" TextWrapping="Wrap"/>
               <ProgressBar Minimum="0" Maximum="100" Value="{Binding CompareProgress}" Height="4" CornerRadius="2"/>
